@@ -1661,10 +1661,23 @@ export default function App() {
     const studentsToDelete = masterStudents.filter((student) => studentNos.includes(student.no));
     if (studentsToDelete.length === 0 || isFirebaseSyncing) return;
 
-    const confirmation = deleteAll
-      ? `Hapus SELURUH ${studentsToDelete.length} data siswa beserta seluruh nilai dan rapornya? Tindakan ini tidak dapat dibatalkan.`
-      : `Hapus ${studentsToDelete.length} data siswa terpilih beserta seluruh nilai dan rapornya? Tindakan ini tidak dapat dibatalkan.`;
-    if (!window.confirm(confirmation)) return;
+    if (deleteAll) {
+      // Penghapusan seluruh database butuh konfirmasi bertingkat agar tidak
+      // terjadi karena salah klik. Sarankan unduh cadangan lebih dulu.
+      const typed = window.prompt(
+        `PERHATIAN: Anda akan menghapus SELURUH ${studentsToDelete.length} data siswa beserta semua nilai dan rapornya.\n\nTindakan ini TIDAK dapat dibatalkan.\n\nKetik HAPUS (huruf kapital) untuk melanjutkan:`
+      );
+      if (typed === null) return;
+      if (typed.trim().toUpperCase() !== 'HAPUS') {
+        if (typed.trim()) {
+          toastError('Penghapusan Dibatalkan', 'Kata konfirmasi tidak cocok. Data siswa tetap aman.');
+        }
+        return;
+      }
+    } else {
+      const confirmation = `Hapus ${studentsToDelete.length} data siswa terpilih beserta seluruh nilai dan rapornya? Tindakan ini tidak dapat dibatalkan.`;
+      if (!window.confirm(confirmation)) return;
+    }
 
     const deletedNos = new Set(studentsToDelete.map((student) => student.no));
     const remainingStudents = masterStudents

@@ -1116,6 +1116,35 @@ const normalizeStudentRecords = (value: unknown): StudentRecord[] => {
     .sort((left, right) => left.no - right.no);
 };
 
+const LOCAL_STUDENTS_BACKUP_KEY = 'rapor_master_local_backup_v1';
+const LEGACY_LOCAL_STUDENTS_KEY = 'rapor_master_multiquarter_v2';
+
+// Cadangan siswa di perangkat. Dipakai saat Cloud Firestore tidak bisa diakses,
+// agar aplikasi tetap bisa dibuka dan datanya tidak hilang.
+const readLocalStudentsBackup = (): StudentRecord[] => {
+  try {
+    const raw = localStorage.getItem(LOCAL_STUDENTS_BACKUP_KEY) || localStorage.getItem(LEGACY_LOCAL_STUDENTS_KEY);
+    if (!raw) return [];
+    const parsed = normalizeStudentRecords(JSON.parse(raw));
+    return parsed.length > 0 ? parsed : [];
+  } catch (error) {
+    console.warn('Gagal membaca cadangan siswa lokal:', error);
+    return [];
+  }
+};
+
+const writeLocalStudentsBackup = (students: StudentRecord[]) => {
+  try {
+    if (!students.length) {
+      localStorage.removeItem(LOCAL_STUDENTS_BACKUP_KEY);
+      return;
+    }
+    localStorage.setItem(LOCAL_STUDENTS_BACKUP_KEY, JSON.stringify(students));
+  } catch (error) {
+    console.warn('Gagal menyimpan cadangan siswa lokal:', error);
+  }
+};
+
 const STUDENT_IMPORT_HEADERS = ['NO', 'NAMA', 'NIS', 'KELAS', 'TAHUN AJARAN'] as const;
 
 const createStudentExcelTemplate = () => {
@@ -1209,8 +1238,21 @@ export default function App() {
   const [editingTeacherId, setEditingTeacherId] = useState<string | null>(null);
 
   // Master Database Multi-Quarter (T1, T2, T3, T4)
-  const [masterStudents, setMasterStudents] = useState<StudentRecord[]>([]);
+  // Dimulai dari cadangan lokal (bila ada) supaya data tetap tampil saat Cloud mati.
+  const [masterStudents, setMasterStudents] = useState<StudentRecord[]>(() => readLocalStudentsBackup());
   const studentSeedStarted = useRef(false);
+
+  // Simpan otomatis ke perangkat (ditunda sedikit agar mengetik tetap lancar).
+  useEffect(() => {
+    const timer = window.setTimeout(() => writeLocalStudentsBackup(masterStudents), 400);
+    return () => window.clearTimeout(timer);
+  }, [masterStudents]);
+
+  useEffect(() => {
+    const persistBeforeUnload = () => writeLocalStudentsBackup(masterStudents);
+    window.addEventListener('beforeunload', persistBeforeUnload);
+    return () => window.removeEventListener('beforeunload', persistBeforeUnload);
+  }, [masterStudents]);
 
   // Derived dataSiswa untuk Triwulan Aktif (digunakan di 9 form penilaian & DBTW)
   const dataSiswa: SiswaData[] = useMemo(() => {
@@ -1375,24 +1417,21 @@ export default function App() {
         if (snapshot.empty && snapshot.metadata.fromCache) return;
         if (!snapshot.empty) {
           const students = snapshot.docs.map((studentDoc) => studentDoc.data() as StudentRecord);
-          setMasterStudents(normalizeStudentRecords(students));
+          const normalized = normalizeStudentRecords(students);
+          setMasterStudents(normalized);
+          writeLocalStudentsBackup(normalized);
           try {
-            localStorage.removeItem('rapor_master_multiquarter_v2');
+            localStorage.removeItem(LEGACY_LOCAL_STUDENTS_KEY);
           } catch (error) {
-            console.warn('Gagal menghapus salinan data siswa lokal:', error);
+            console.warn('Gagal menghapus salinan data siswa lokal lama:', error);
           }
           return;
         }
 
         if (studentSeedStarted.current) return;
         studentSeedStarted.current = true;
-        let initialStudents = INITIAL_MASTER_STUDENTS;
-        try {
-          const legacyData = localStorage.getItem('rapor_master_multiquarter_v2');
-          if (legacyData) initialStudents = normalizeStudentRecords(JSON.parse(legacyData));
-        } catch (error) {
-          console.warn('Gagal membaca data siswa lokal untuk migrasi:', error);
-        }
+        let initialStudents = readLocalStudentsBackup();
+        if (initialStudents.length === 0) initialStudents = INITIAL_MASTER_STUDENTS;
         void saveStudentsToFirebase(initialStudents, 'Data awal siswa berhasil dimigrasikan ke Firestore.')
           .then((saved) => {
             if (!saved) return;
@@ -1406,6 +1445,9 @@ export default function App() {
       (error) => {
         console.warn('Firestore /students onSnapshot error:', error);
         setFirebaseConnected(false);
+        // Cloud tidak bisa diakses: pakai cadangan lokal agar data tetap tampil.
+        const localStudents = readLocalStudentsBackup();
+        setMasterStudents((current) => (current.length > 0 ? current : localStudents));
       }
     );
 
@@ -1512,7 +1554,21 @@ export default function App() {
   // Simpan perbedaan daftar siswa sebagai operasi dokumen Firestore.
   const saveStudentsToFirebase = async (newStudents: StudentRecord[], customMsg?: string) => {
     const normalizedStudents = normalizeStudentRecords(newStudents);
+    // Selalu simpan ke perangkat lebih dulu, jadi data tidak pernah hilang
+    // meskipun Cloud Firestore sedang tidak bisa diakses.
+    writeLocalStudentsBackup(normalizedStudents);
     setIsFirebaseSyncing(true);
+
+    if (!firebaseConnected) {
+      setMasterStudents(normalizedStudents);
+      setIsFirebaseSyncing(false);
+      toastSuccess(
+        'Tersimpan di Perangkat',
+        customMsg || 'Cloud Firestore tidak aktif. Data siswa tersimpan aman di perangkat ini (mode lokal).'
+      );
+      return true;
+    }
+
     try {
       const studentsRef = collection(db, 'students');
       const snapshot = await getDocs(studentsRef);
@@ -1545,7 +1601,12 @@ export default function App() {
       return true;
     } catch (err: any) {
       console.error('Gagal menyimpan siswa ke Firebase:', err);
-      toastError('Gagal Menyimpan Data Siswa', err?.message || 'Terjadi kesalahan saat menyimpan ke Firestore.');
+      setMasterStudents(normalizedStudents);
+      setFirebaseConnected(false);
+      toastError(
+        'Tersimpan Lokal, Cloud Gagal',
+        `Data tetap aman di perangkat ini. Cloud Firestore menolak penyimpanan: ${err?.message || 'terjadi kesalahan.'}`
+      );
       return false;
     } finally {
       setIsFirebaseSyncing(false);
@@ -1733,9 +1794,22 @@ export default function App() {
     }
 
     // 2. Cek Guru dari realtime list teachers
-    const matchedTeacher = teachersList.find(
+    let matchedTeacher = teachersList.find(
       (t) => t.username.toLowerCase() === inputUser.toLowerCase() && t.password === inputPass
     );
+    // Mode lokal: bila daftar guru tidak bisa dimuat dari Cloud, tetap izinkan
+    // akun guru bawaan agar aplikasi tidak terkunci.
+    if (!matchedTeacher && teachersList.length === 0 && inputUser.toLowerCase() === 'guru4' && inputPass === 'guru4password#') {
+      matchedTeacher = {
+        id: 'teacher_local_default',
+        nama: 'Yuliono Nurokhim, S.Pd',
+        tingkatKelas: '4',
+        namaKelas: 'Kelas IV (Fase B)',
+        username: 'guru4',
+        password: 'guru4password#',
+        niy: '89070107222028'
+      };
+    }
     if (matchedTeacher) {
       const guruUser: UserAccount = {
         role: 'guru',
@@ -1850,6 +1924,7 @@ export default function App() {
   const kopFileInputRef = useRef<HTMLInputElement | null>(null);
   const dbKopFileInputRef = useRef<HTMLInputElement | null>(null);
   const studentImportInputRef = useRef<HTMLInputElement | null>(null);
+  const studentBackupInputRef = useRef<HTMLInputElement | null>(null);
 
   // State Kop Gambar yang diunggah pengguna (disimpan permanen di localStorage)
   const [uploadedKopImage, setUploadedKopImage] = useState<string | null>(() => {
@@ -2873,6 +2948,78 @@ export default function App() {
     }
   };
 
+  // Unduh seluruh data siswa + nilai T1-T4 sebagai satu file cadangan JSON.
+  const handleDownloadStudentBackup = () => {
+    if (masterStudents.length === 0) {
+      toastError('Belum Ada Data', 'Tidak ada data siswa yang bisa diunduh.');
+      return;
+    }
+    try {
+      const blob = new Blob([JSON.stringify(masterStudents, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `cadangan-data-rapor-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+      toastSuccess(
+        'Cadangan Berhasil Diunduh',
+        `${masterStudents.length} siswa beserta nilai T1-T4 tersimpan dalam file JSON. Simpan file ini di tempat aman.`
+      );
+    } catch (error) {
+      console.error('Gagal mengunduh cadangan siswa:', error);
+      toastError('Gagal Mengunduh Cadangan', 'Browser menolak proses unduhan. Coba lagi.');
+    }
+  };
+
+  // Pulihkan data siswa dari file cadangan JSON (hasil tombol Unduh Cadangan,
+  // recovery-students.json, atau ekspor Firestore).
+  const handleRestoreStudentBackup = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+
+    if (!file.name.toLowerCase().endsWith('.json')) {
+      toastError('Format File Tidak Didukung', 'Pilih file cadangan berekstensi .json.');
+      return;
+    }
+
+    try {
+      const parsed = JSON.parse(await file.text());
+      const candidates = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.students)
+          ? parsed.students
+          : null;
+      if (!candidates) {
+        throw new Error('File tidak berisi daftar siswa. Gunakan file cadangan dari aplikasi ini.');
+      }
+
+      const restored = normalizeStudentRecords(candidates);
+      if (restored.length === 0) {
+        throw new Error('Tidak ada data siswa yang valid di dalam file.');
+      }
+
+      setMasterStudents(restored);
+      writeLocalStudentsBackup(restored);
+      setSelectedStudentNum(restored[0].no);
+      setSelectedStudentNos([]);
+      toastSuccess(
+        'Cadangan Berhasil Dipulihkan',
+        `${restored.length} siswa dimuat ke perangkat ini. Nilai T1-T4 ikut dipulihkan.`
+      );
+
+      if (firebaseConnected) {
+        void saveStudentsToFirebase(restored, 'Data cadangan berhasil dipulihkan dan disinkronkan ke Cloud Firestore.');
+      }
+    } catch (error: any) {
+      console.error('Gagal memulihkan cadangan siswa:', error);
+      toastError('Gagal Memulihkan Cadangan', error?.message || 'File cadangan tidak dapat dibaca.');
+    }
+  };
+
   // Eksekutor Cetak dari Modal Pengaturan Printer & Kertas
   const handleExecutePrint = (asNewTab: boolean = false) => {
     setPrintStatus('Menyiapkan dokumen cetak sesuai konfigurasi...');
@@ -3269,12 +3416,12 @@ export default function App() {
               title={
                 firebaseConnected
                   ? 'Terhubung ke Cloud Firestore'
-                  : firebaseConfigError || 'Jaringan Firebase terputus'
+                  : firebaseConfigError || 'Cloud tidak tersedia — data tersimpan di perangkat ini'
               }
             >
               <span className={`w-2 h-2 rounded-full ${firebaseConnected ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'}`} />
               <span className="hidden md:inline">
-                {firebaseConnected ? 'Firestore Aktif' : db ? 'Offline' : 'Firebase Belum Diatur'}
+                {firebaseConnected ? 'Firestore Aktif' : db ? 'Mode Lokal' : 'Firebase Belum Diatur'}
               </span>
             </div>
 
@@ -5136,6 +5283,29 @@ export default function App() {
                       <Upload className="w-3.5 h-3.5" />
                       Impor Excel
                     </button>
+                    <input
+                      ref={studentBackupInputRef}
+                      type="file"
+                      accept=".json,application/json"
+                      onChange={handleRestoreStudentBackup}
+                      className="hidden"
+                    />
+                    <button
+                      onClick={handleDownloadStudentBackup}
+                      className="px-3 py-1.5 bg-slate-700 hover:bg-slate-800 text-white rounded-lg text-xs font-bold flex items-center gap-1 shadow cursor-pointer"
+                      title="Unduh seluruh data siswa dan nilai T1-T4 sebagai cadangan JSON"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Unduh Cadangan
+                    </button>
+                    <button
+                      onClick={() => studentBackupInputRef.current?.click()}
+                      className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold flex items-center gap-1 shadow cursor-pointer"
+                      title="Pulihkan data siswa dari file cadangan JSON"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      Pulihkan Cadangan
+                    </button>
 
                     <button
                       onClick={() => saveStudentsToFirebase(masterStudents, 'Seluruh data siswa berhasil disinkronkan ke Cloud Firestore.')}
@@ -5162,6 +5332,23 @@ export default function App() {
                       title="Hapus seluruh siswa beserta semua nilai dan rapornya"
                     >
                       <Trash2 className="w-3.5 h-3.5" /> Hapus Semua
+                    </button>
+                  </div>
+                )}
+                {!firebaseConnected && (
+                  <div className="w-full flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
+                    <div className="flex items-start gap-2">
+                      <CloudOff className="w-4 h-4 mt-0.5 shrink-0" />
+                      <span>
+                        <strong>Mode lokal aktif.</strong> Cloud Firestore tidak dapat diakses. Semua perubahan disimpan otomatis di perangkat ini.
+                        Unduh cadangan JSON secara berkala agar data tetap aman.
+                      </span>
+                    </div>
+                    <button
+                      onClick={handleDownloadStudentBackup}
+                      className="shrink-0 px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white font-bold"
+                    >
+                      Unduh Cadangan Sekarang
                     </button>
                   </div>
                 )}

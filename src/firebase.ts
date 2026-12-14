@@ -2,12 +2,12 @@ import { getApp, getApps, initializeApp } from 'firebase/app';
 import { getFirestore } from 'firebase/firestore';
 
 const firebaseConfig = {
-  apiKey: 'AIzaSyAmdfxeSue5bhsjQNnSabvDofFfmcPCaWM',
-  authDomain: 'triwulanyuli1-4e726.firebaseapp.com',
-  projectId: 'triwulanyuli1-4e726',
-  storageBucket: 'triwulanyuli1-4e726.firebasestorage.app',
-  messagingSenderId: '676044981092',
-  appId: '1:676044981092:web:4dd59dfda8e97101673071'
+  apiKey: 'AIzaSyDH9Aw6hAqIsykbvwyXMlmCqIu4ZSSUTGM',
+  authDomain: 'triwulanyuli-eab97.firebaseapp.com',
+  projectId: 'triwulanyuli-eab97',
+  storageBucket: 'triwulanyuli-eab97.firebasestorage.app',
+  messagingSenderId: '55180658790',
+  appId: '1:55180658790:web:3a3edef1b34bbc6768c5a7'
 };
 
 export const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
